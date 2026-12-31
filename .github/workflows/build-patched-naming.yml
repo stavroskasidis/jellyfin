@@ -1,0 +1,134 @@
+name: Build patched Emby.Naming.dll
+
+# Rebuilds Emby.Naming.dll for one upstream release with the external subtitle
+# language fix applied. See .github/patches/README.md for how to install it.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream Jellyfin release tag, the same version as the server (e.g. v10.11.11)
+        required: true
+        type: string
+
+run-name: Patched Emby.Naming.dll for ${{ inputs.tag }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The tag is untrusted input. Scripts only ever read it from this variable.
+      TAG: ${{ inputs.tag }}
+      PARSER: Emby.Naming/ExternalFiles/ExternalPathParser.cs
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - name: Validate the tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]{1,4}\.[0-9]{1,4}(\.[0-9]{1,4})?$ ]]; then
+            echo "::error title=Invalid tag::Expected a stable release tag such as v10.11.11."
+            exit 1
+          fi
+
+      - name: Check out the patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: patches
+          sparse-checkout: .github/patches
+          persist-credentials: false
+
+      - name: Check out the upstream release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jellyfin/jellyfin
+          ref: refs/tags/${{ inputs.tag }}
+          path: jellyfin
+          persist-credentials: false
+
+      - name: Apply the fix
+        working-directory: jellyfin
+        run: |
+          # Releases with the fix decide on the language tag, not the display name.
+          if ! grep -qF "culture.Name.Contains('-'" "$PARSER"; then
+            if grep -qF "TwoLetterISOLanguageName" "$PARSER"; then
+              echo "::error title=No patch needed::$TAG already contains the subtitle language fix. Install the official release as it is."
+            else
+              echo "::error title=Unknown source::$PARSER in $TAG has neither the known bug nor the known fix. Check it by hand."
+            fi
+            exit 1
+          fi
+
+          if ! git apply --verbose ../patches/.github/patches/external-subtitle-language.patch; then
+            echo "::error title=Patch does not apply::$TAG still has the bug, but the code around it changed. Update .github/patches/external-subtitle-language.patch."
+            exit 1
+          fi
+          git diff
+
+      - name: Find the SDK version
+        id: sdk
+        working-directory: jellyfin
+        run: |
+          # global.json names a minimum such as 9.0.0, which is not an SDK that can be downloaded.
+          version="$(jq -er '.sdk.version' global.json)"
+          if [[ ! "$version" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            echo "::error title=Unknown SDK::Unexpected SDK version in global.json."
+            exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}.x" >> "$GITHUB_OUTPUT"
+
+      - name: Install the SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: ${{ steps.sdk.outputs.version }}
+
+      - name: Run the naming tests
+        working-directory: jellyfin
+        run: dotnet test tests/Jellyfin.Naming.Tests/Jellyfin.Naming.Tests.csproj --configuration Release
+
+      - name: Build the DLL
+        working-directory: jellyfin
+        run: |
+          dotnet build Emby.Naming/Emby.Naming.csproj --configuration Release --output "$RUNNER_TEMP/build"
+          mkdir "$RUNNER_TEMP/artifact"
+          cp "$RUNNER_TEMP/build/Emby.Naming.dll" "$RUNNER_TEMP/artifact/"
+
+      - name: Check the DLL version
+        shell: pwsh
+        run: |
+          $dll = Join-Path $env:RUNNER_TEMP 'artifact/Emby.Naming.dll'
+          $expected = [version]$env:TAG.Substring(1)
+          $assembly = [Reflection.AssemblyName]::GetAssemblyName($dll).Version
+          $file = [version][Diagnostics.FileVersionInfo]::GetVersionInfo($dll).FileVersion
+
+          foreach ($actual in $assembly, $file) {
+            if ($actual.Major -ne $expected.Major -or
+                $actual.Minor -ne $expected.Minor -or
+                [Math]::Max($actual.Build, 0) -ne [Math]::Max($expected.Build, 0)) {
+              Write-Output "::error title=Version mismatch::Built $actual for $env:TAG."
+              exit 1
+            }
+          }
+
+          $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
+          @(
+            "### Patched Emby.Naming.dll for $env:TAG"
+            ''
+            "- Assembly version: $assembly"
+            "- File version: $file"
+            "- SHA-256: ``$hash``"
+            ''
+            "Use it only on a server running exactly $env:TAG. Install steps are in ``.github/patches/README.md``."
+          ) | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload the DLL
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Emby.Naming-${{ inputs.tag }}-patched
+          path: ${{ runner.temp }}/artifact/Emby.Naming.dll
+          if-no-files-found: error
